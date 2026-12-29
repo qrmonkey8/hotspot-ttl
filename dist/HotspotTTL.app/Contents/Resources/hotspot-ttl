@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PF_ANCHOR="com.apple/250.HotspotTTL"
+PF_TOKEN_FILE="/tmp/hotspot-ttl.pf.token"
+SPOOF_TTL=65
+NORMAL_TTL=64
+
+get_port_device() {
+  local port_name="$1"
+  networksetup -listallhardwareports | awk -v port="$port_name" '
+    $0 == "Hardware Port: " port { found = 1; next }
+    found && $1 == "Device:" { print $2; exit }
+    found && /^$/ { found = 0 }
+  '
+}
+
+get_active_services() {
+  local services=()
+  while IFS= read -r svc; do
+    if [[ "$svc" == "Wi-Fi" || "$svc" == "iPhone USB" ]]; then
+      services+=("$svc")
+    fi
+  done < <(networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//')
+  printf '%s\n' "${services[@]}"
+}
+
+require_root() {
+  if [[ "$EUID" -ne 0 ]]; then
+    exec sudo "$0" "$@"
+  fi
+}
+
+cmd_status() {
+  local ip4 ip6
+  ip4="$(sysctl -n net.inet.ip.ttl)"
+  ip6="$(sysctl -n net.inet6.ip6.hlim)"
+  echo "sysctl net.inet.ip.ttl   = $ip4"
+  echo "sysctl net.inet6.ip6.hlim = $ip6"
+
+  while IFS= read -r svc; do
+    [[ -z "$svc" ]] && continue
+    local dev v6
+    dev="$(get_port_device "$svc" || true)"
+    v6="$(networksetup -getinfo "$svc" 2>/dev/null | grep -E '^IPv6:' || echo 'IPv6: unknown')"
+    echo "$svc (${dev:-none}): $v6"
+  done < <(get_active_services)
+
+  if [[ "$EUID" -eq 0 ]]; then
+    echo "pf anchor ($PF_ANCHOR):"
+    pfctl -a "$PF_ANCHOR" -s rules 2>/dev/null || echo "  (empty)"
+  else
+    echo "pf anchor ($PF_ANCHOR): run with sudo to inspect"
+  fi
+}
+
+cmd_on() {
+  require_root on
+
+  sysctl -w "net.inet.ip.ttl=$SPOOF_TTL" "net.inet6.ip6.hlim=$SPOOF_TTL" >/dev/null
+
+  local pf_rules=""
+  while IFS= read -r svc; do
+    [[ -z "$svc" ]] && continue
+    local dev
+    dev="$(get_port_device "$svc" || true)"
+    if [[ -n "$dev" ]]; then
+      pf_rules+="scrub out on $dev all min-ttl $SPOOF_TTL"$'\n'
+    fi
+    networksetup -setv6off "$svc" 2>/dev/null || true
+  done < <(get_active_services)
+
+  if [[ -n "$pf_rules" ]]; then
+    printf '%s' "$pf_rules" | pfctl -a "$PF_ANCHOR" -f - 2>/dev/null
+    if [[ ! -f "$PF_TOKEN_FILE" ]]; then
+      local token
+      token="$(pfctl -E 2>&1 | awk '/Token/ { print $NF }')"
+      [[ -n "$token" ]] && printf '%s\n' "$token" > "$PF_TOKEN_FILE"
+    fi
+  fi
+
+  echo "Hotspot TTL spoofing ENABLED (TTL=$SPOOF_TTL)."
+  cmd_status
+}
+
+cmd_off() {
+  require_root off
+
+  sysctl -w "net.inet.ip.ttl=$NORMAL_TTL" "net.inet6.ip6.hlim=$NORMAL_TTL" >/dev/null
+
+  pfctl -a "$PF_ANCHOR" -F all 2>/dev/null || true
+  if [[ -f "$PF_TOKEN_FILE" ]]; then
+    local token
+    token="$(cat "$PF_TOKEN_FILE")"
+    [[ -n "$token" ]] && pfctl -X "$token" 2>/dev/null || true
+    rm -f "$PF_TOKEN_FILE"
+  fi
+
+  while IFS= read -r svc; do
+    [[ -z "$svc" ]] && continue
+    networksetup -setv6automatic "$svc" 2>/dev/null || true
+  done < <(get_active_services)
+
+  echo "Hotspot TTL spoofing DISABLED (TTL=$NORMAL_TTL)."
+  cmd_status
+}
+
+cmd_toggle() {
+  local current
+  current="$(sysctl -n net.inet.ip.ttl)"
+  if [[ "$current" -eq "$SPOOF_TTL" ]]; then
+    cmd_off
+  else
+    cmd_on
+  fi
+}
+
+case "${1:-status}" in
+  on)     cmd_on ;;
+  off)    cmd_off ;;
+  toggle) cmd_toggle ;;
+  status) cmd_status ;;
+  *)
+    echo "Usage: hotspot-ttl {on|off|toggle|status}" >&2
+    exit 1
+    ;;
+esac
